@@ -5,11 +5,10 @@ import os
 import shutil
 import sys
 import json
-from urllib import request
 
 HOME = os.path.expanduser("~")
-STEAM_PATH = HOME + "/.steam/steam/steamapps/common/"
-IS_FLATPAK = False
+STEAM_ROOT = HOME + "/.local/share/Steam"
+STEAM_PATH = os.path.join(STEAM_ROOT, "steamapps/common/")
 
 ARGS = sys.argv[1:]
 
@@ -27,39 +26,73 @@ def help():
 Usage: proton-config <SUBCOMMAND> [VALUE]
 
 Avaliable subcommands:
-    rpc-enable <yes/no> - Enable support for Discord Rich Persence
-    rpc-path   <PATH>   - Set PATH for exe to handle IPC Discord Rich Persence
-    version             - Show current version
+    version            - Show current version
     path       <PATH>   - Set Proton PATH
     prefix     <PATH>   - Set Proton's prefix PATH
+    runtime    <VALUE>  - Steam runtime: auto (default), off, or its folder path
     list                - Show list of Proton installed
     show                - Show the contents in config.json
     uninstall           - Uninstall Proton CLI helper
     explorer            - Open driver C: in external file manager
 """)
 
+# Possible Steam roots. steamcmd has no fixed location, so a candidate is only
+# accepted if it actually contains Steam content (see is_steam_root).
+STEAM_CANDIDATES = [
+    ("Steam client", HOME + "/.local/share/Steam"),
+    ("Steam client (flatpak)", HOME + "/.var/app/com.valvesoftware.Steam/.local/share/Steam"),
+    ("steamcmd", HOME + "/.steam"),
+    ("steamcmd", HOME + "/Steam"),
+]
+
+
+def is_steam_root(path):
+    if not os.path.isdir(path):
+        return False
+    return any(os.path.isdir(os.path.join(path, d))
+               for d in ("steamapps", "SteamApps", "compatibilitytools.d", "steamcmd"))
+
+
+def apps_path(root):
+    # steamcmd setups may create "SteamApps" instead of "steamapps"
+    for name in ("steamapps", "SteamApps"):
+        p = os.path.join(root, name, "common")
+        if os.path.isdir(p):
+            return p + "/"
+    return os.path.join(root, "steamapps", "common") + "/"
+
+
 def steam_source():
+    global STEAM_ROOT
     global STEAM_PATH
-    global IS_FLATPAK
-    steam_system_path = HOME + "/.local/share/Steam/"
-    steam_flatpak_path = HOME + "/.var/app/com.valvesoftware.Steam/.local/share/Steam/"
-    steam_flatpak_apps_path = steam_flatpak_path + "steamapps/common/"
-    if os.path.isdir(steam_flatpak_path) and os.path.isdir(steam_system_path):
-        print("You have steam client installed on both system and flatpak!")
-        print("Which steam client do you want to use for?")
-        confirm = ask("Y - choose for system, N - choose for flatpak")
-        if not confirm:
-            STEAM_PATH = steam_flatpak_apps_path
-            IS_FLATPAK = True
-            print("Chosen flatpak!")
-        else:
-            print("Chosen system!")
-    elif not os.path.isdir(steam_system_path):
-        STEAM_PATH = steam_flatpak_apps_path
-        IS_FLATPAK = True
-    elif not os.path.isdir(steam_system_path) and not os.path.isdir(steam_flatpak_path):
-        print("You don't have Steam client installed! Please install first.")
+
+    found = []
+    for label, path in STEAM_CANDIDATES:
+        real = os.path.realpath(path)
+        if is_steam_root(path) and real not in [r for _, r in found]:
+            found.append((label, real))
+
+    if not found:
+        print("No Steam found (Steam client, flatpak or steamcmd). Please install one first.")
         sys.exit(1)
+    elif len(found) == 1:
+        label, root = found[0]
+    else:
+        print("Found more than one Steam install. Which one do you want to use?")
+        for i, (label, root) in enumerate(found):
+            print(f"{i} - {label} at {root}")
+        while True:
+            try:
+                label, root = found[int(input("> "))]
+                break
+            except KeyboardInterrupt:
+                sys.exit()
+            except (ValueError, IndexError):
+                continue
+
+    print(f"Chosen {label} at {root}")
+    STEAM_ROOT = root
+    STEAM_PATH = apps_path(root)
 
 
 def get_config():
@@ -74,71 +107,31 @@ def ask(question: str) -> bool:
     return i.lower() in ["yes", "y"]
 
 
-def create_local_if_not_exists():
-    local_path = HOME + "/.local/share/proton-cli"
-    if not os.path.isdir(local_path):
-        os.makedirs(local_path)
-    if not os.path.isdir(local_path + "/proton"):
-        os.makedirs(local_path + "/proton")
-
-
-def boolean(value: str) -> bool:
-    if value.lower() in ["yes", "true", "y"]:
-        return True
-    elif value.lower() in ["no", "false", "n"]:
-        return False
-    else:
-        help()
-        sys.exit(1)
-
 def proton_sources():
-    steam_source()
-    global IS_FLATPAK
-    steam_arr = [{"name": l, "path": STEAM_PATH} for l in os.listdir(STEAM_PATH) if "proton" in l.lower()]
-    if IS_FLATPAK:
-        steam_compartibility_path = HOME + "/.var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d/"
+    global STEAM_ROOT
+    global STEAM_PATH
+    # Prefer the root recorded at install time; detect only if it's missing.
+    root = get_config().get("STEAM_ROOT")
+    if root and is_steam_root(root):
+        STEAM_ROOT = root
+        STEAM_PATH = apps_path(root)
     else:
-        steam_compartibility_path = HOME + "/.local/share/Steam/compatibilitytools.d/"
-    comp_arr = [{"name": l, "path": steam_compartibility_path} for l in os.listdir(steam_compartibility_path) if "proton" in l.lower()]
+        steam_source()
+
+    def scan(path):
+        # Missing directories are normal (e.g. no GE-Proton installed yet)
+        if not os.path.isdir(path):
+            return []
+        return [l for l in os.listdir(path) if "proton" in l.lower()]
+
+    compat_path = os.path.join(STEAM_ROOT, "compatibilitytools.d")
+    steam_arr = [{"name": l, "path": STEAM_PATH} for l in scan(STEAM_PATH)]
+    comp_arr = [{"name": l, "path": compat_path} for l in scan(compat_path)]
     return steam_arr + comp_arr
 
 
 def main():
-    if ARGS[0] == "rpc-enable":
-        if not ARGS[1]:
-            help()
-            return
-        else:
-            config = get_config()
-            arg = boolean(ARGS[1])
-            local_path = HOME + "/.local/share/proton-cli"
-            exe = os.path.join(local_path, "winediscordipcbridge.exe")
-            if arg is True and not os.path.isfile(exe):
-                create_local_if_not_exists()
-                print("Downloading winediscordipcbridge.exe...")
-                request.urlretrieve(
-                    "https://github.com/0e4ef622/wine-discord-ipc-bridge/releases/download/v0.0.2/winediscordipcbridge.exe", exe)
-                print("Downloaded!")
-                config["RPC"]["path"] = exe
-            with open(HOME + "/.config/proton-cli/config.json", "w") as f:
-                config["RPC"]["enable"] = arg
-                json.dump(config, f)
-                f.close()
-            print('RPC support enabled!' if arg else "RPC support disabled!")
-
-    elif ARGS[0] == "rpc-path":
-        if not ARGS[1]:
-            help()
-            return
-        else:
-            config = get_config()
-            with open(HOME + "/.config/proton-cli/config.json", "w") as f:
-                config["RPC"]["path"] = " ".join(ARGS[1:])
-                json.dump(config, f)
-                f.close()
-            print("RPC exe path has been changed!")
-
-    elif ARGS[0] == "version":
+    if ARGS[0] == "version":
         local_path = HOME + "/.local/share/proton-cli"
         ver = os.path.join(local_path, "version")
         if os.path.exists(ver):
@@ -170,6 +163,21 @@ def main():
                 config["PROTON_PATH"] = " ".join(ARGS[1:])
                 json.dump(config, f)
                 f.close()
+
+    elif ARGS[0] == "runtime":
+        value = " ".join(ARGS[1:])
+        if not value:
+            help()
+            return
+        if value not in ("auto", "off"):
+            value = os.path.abspath(os.path.expanduser(value))
+            if not os.path.isfile(os.path.join(value, "_v2-entry-point")):
+                print(f"No _v2-entry-point in {value}, not a runtime folder.")
+                sys.exit(1)
+        config = get_config()
+        config["RUNTIME"] = value
+        with open(HOME + "/.config/proton-cli/config.json", "w") as f:
+            json.dump(config, f)
 
     elif ARGS[0] == "list":
         dirs = proton_sources()

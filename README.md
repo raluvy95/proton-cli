@@ -5,7 +5,6 @@ A Python script for making your current installed Proton able to use in a termin
 
 # Features
 * Necessary enviorments to make Proton able to run in Terminal 
-* Discord RPC support. It will ask during installation.
 * Can switch Proton version.
 * Supports Steam installed with [Flatpak](https://www.flatpak.org/) 
 
@@ -25,10 +24,6 @@ To configure Proton CLI, there are two ways:<br>
 
 # Troubleshooting
 Open a new issue related about this and we will try to fix.
-
-# Acknowledgements
-
-* [wine discord ipc bridge](https://github.com/0e4ef622/wine-discord-ipc-bridge) - Used to make RPC working with wine/proton.
 
 # Notes
 This project is only used for my personal purpose. I don't expect this to support Steam Deck and others like that. Would be really awesome if you open new pull request for new feature and bug fixes!

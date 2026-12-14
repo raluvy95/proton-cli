@@ -3,6 +3,9 @@
 
 import json
 import os
+import re
+import shlex
+import subprocess
 import sys
 
 HOME = os.path.expanduser("~")
@@ -14,36 +17,123 @@ def get_config():
         return j
 
 
-def safe_path(path: str) -> str:
-    return os.path.normpath(path).replace(' ', '\ ')
-
-
 CONFIG = get_config()
 
-try:
-    PROTON_PREFIX = CONFIG["PROTON_PREFIX"]
-except:
-    PROTON_PREFIX = HOME + "/.local/share/proton-cli/proton"
+PROTON_PREFIX = CONFIG.get("PROTON_PREFIX") or HOME + "/.local/share/proton-cli/proton"
 
-# Required enviorments for Proton to run in CLI
+# Steam root chosen during install (standalone or flatpak). Falls back to the
+# standalone location only for configs written before STEAM_ROOT existed.
+STEAM_ROOT = CONFIG.get("STEAM_ROOT") or f"{HOME}/.local/share/Steam"
+
+# Required enviorments for Proton to run in CLI.
+# Passed as a dict to subprocess, never through a shell, so no escaping needed.
 ENV = {
-    "STEAM_COMPAT_CLIENT_INSTALL_PATH": safe_path(f"{HOME}/.local/share/Steam"),
-    "STEAM_COMPAT_DATA_PATH": safe_path(PROTON_PREFIX),
+    "STEAM_COMPAT_CLIENT_INSTALL_PATH": STEAM_ROOT,
+    "STEAM_COMPAT_DATA_PATH": PROTON_PREFIX,
+}
+
+# ARGUMENTS used to be spliced into a shell line, so they can hold leading
+# NAME=value assignments (env vars) and a wrapper command (e.g. gamemoderun).
+# Keep that meaning without a shell: assignments before the first word go to
+# the environment, everything after becomes the command prefix.
+ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def split_arguments(items):
+    extra_env = {}
+    prefix = []
+    for word in shlex.split(" ".join(items)):
+        if not prefix and ASSIGNMENT.match(word):
+            key, value = word.split("=", 1)
+            extra_env[key] = value
+        else:
+            prefix.append(word)
+    return extra_env, prefix
+
+
+# Steam Linux Runtimes: app id from toolmanifest.vdf -> folder in steamapps/common
+RUNTIMES = {
+    "1628350": "SteamLinuxRuntime_sniper",  # 3.0
+    "4183110": "SteamLinuxRuntime_4",       # 4.0
 }
 
 
-# Enviorments for enabled Discord RPC
-if CONFIG["RPC"]["enable"]:
-    ENV["PROTON_REMOTE_DEBUG_CMD"] = safe_path(CONFIG["RPC"]["path"])
-    ENV["PRESSURE_VESSEL_FILESYSTEMS_RW"] = "/run/user/1000/discord-ipc-0"
+def read_text(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
 
-command_line = ''
 
-for k, v in ENV.items():
-    command_line += f"{k}={v} "
+def required_runtime(proton):
+    # Proton declares the runtime it was built for next to its "proton" script.
+    manifest = read_text(os.path.join(os.path.dirname(proton), "toolmanifest.vdf"))
+    match = re.search(r'"require_tool_appid"\s+"(\d+)"', manifest)
+    return match.group(1) if match else None
 
-for it in CONFIG["ARGUMENTS"]:
-    command_line += f"{it} "
 
-command_line += f'{safe_path(CONFIG["PROTON_PATH"])} run {safe_path(" ".join(sys.argv[1:]))}'
-os.system(command_line)
+def find_runtime(proton, folder):
+    # Proton's own library first, then the Steam root and its other libraries.
+    commons = [os.path.dirname(os.path.dirname(proton))]
+    libraries = [STEAM_ROOT]
+    vdf = read_text(os.path.join(STEAM_ROOT, "steamapps", "libraryfolders.vdf"))
+    libraries += re.findall(r'"path"\s+"([^"]+)"', vdf)
+    for library in libraries:
+        for apps in ("steamapps", "SteamApps"):
+            commons.append(os.path.join(library, apps, "common"))
+    for common in commons:
+        path = os.path.join(common, folder)
+        if os.path.isfile(os.path.join(path, "_v2-entry-point")):
+            return path
+    return None
+
+
+def runtime_prefix(proton):
+    # RUNTIME in config.json: "auto" (default), "off", or a runtime folder.
+    setting = CONFIG.get("RUNTIME") or "auto"
+    if setting == "off":
+        return []
+    if setting == "auto":
+        appid = required_runtime(proton)
+        folder = RUNTIMES.get(appid)
+        if not folder:
+            return []
+        path = find_runtime(proton, folder)
+        if not path:
+            print(f"Warning: this Proton wants {folder}, but it was not found. "
+                  f"Running without it. Install Steam app {appid}, or use "
+                  "proton-config runtime <PATH>.", file=sys.stderr)
+            return []
+    else:
+        path = os.path.expanduser(setting)
+    return [os.path.join(path, "_v2-entry-point"), "--verb=run", "--"]
+
+
+if len(sys.argv[1:]) < 1:
+    print("Usage: proton-cli <path/to/app.exe>")
+    sys.exit(1)
+
+# Same as before: all arguments form one path, relative or absolute.
+exe = os.path.normpath(" ".join(sys.argv[1:]))
+
+arg_env, wrapper = split_arguments(CONFIG["ARGUMENTS"])
+
+env = {**os.environ, **arg_env, **ENV}
+proton = CONFIG["PROTON_PATH"]
+runtime = runtime_prefix(proton)
+if runtime:
+    # The container only sees some of the host, so list what Proton has to reach
+    # (e.g. games or Proton on another drive).
+    mounts = [os.path.dirname(os.path.abspath(exe)), os.path.dirname(proton), STEAM_ROOT]
+    if env.get("STEAM_COMPAT_MOUNTS"):
+        mounts.append(env["STEAM_COMPAT_MOUNTS"])
+    env["STEAM_COMPAT_MOUNTS"] = ":".join(mounts)
+cmd = wrapper + runtime + [proton, "run", exe]
+
+try:
+    result = subprocess.run(cmd, env=env)
+except FileNotFoundError as e:
+    print(f"Could not start Proton: {e}")
+    sys.exit(1)
+sys.exit(result.returncode)
